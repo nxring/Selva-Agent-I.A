@@ -5,7 +5,6 @@ import { Send, Copy, CheckCircle2, RefreshCw } from "lucide-react";
 export default function Integrations() {
   const [loading, setLoading] = useState(true);
   const [integration, setIntegration] = useState<any>(null);
-  const [userId, setUserId] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -17,7 +16,6 @@ export default function Integrations() {
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) return;
-      setUserId(session.user.id);
 
       const { data } = await supabase
         .from("telegram_integrations")
@@ -36,13 +34,18 @@ export default function Integrations() {
   };
 
   const generateCode = async () => {
-    if (!userId) return;
     setGenerating(true);
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) return;
+
       const res = await fetch("/api/telegram/link", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId })
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({})
       });
       if (res.ok) {
         await fetchIntegration();
