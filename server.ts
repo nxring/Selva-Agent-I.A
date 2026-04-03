@@ -6,12 +6,61 @@ import cors from "cors";
 import { createClient } from "@supabase/supabase-js";
 import { processMessage } from "./src/server/agent.js";
 import { v4 as uuidv4 } from "uuid";
+import { z } from "zod";
 
 dotenv.config();
 
 const supabaseUrl = process.env.VITE_SUPABASE_URL || "";
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
 const supabase = createClient(supabaseUrl, supabaseServiceKey);
+const telegramWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || "";
+
+const chatBodySchema = z.object({
+  text: z.string().trim().min(1).max(2000),
+});
+
+const telegramLinkBodySchema = z.object({});
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const rateLimits = new Map<string, { count: number; windowStart: number }>();
+
+function isRateLimited(key: string) {
+  const now = Date.now();
+  const current = rateLimits.get(key);
+
+  if (!current || now - current.windowStart > RATE_LIMIT_WINDOW_MS) {
+    rateLimits.set(key, { count: 1, windowStart: now });
+    return false;
+  }
+
+  current.count += 1;
+  if (current.count > RATE_LIMIT_MAX_REQUESTS) {
+    return true;
+  }
+  return false;
+}
+
+function safeCompare(valueA: string, valueB: string) {
+  if (valueA.length !== valueB.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < valueA.length; i++) {
+    mismatch |= valueA.charCodeAt(i) ^ valueB.charCodeAt(i);
+  }
+  return mismatch === 0;
+}
+
+async function getAuthenticatedUserId(req: express.Request) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith("Bearer ")) return null;
+
+  const accessToken = authHeader.slice(7);
+  if (!accessToken) return null;
+
+  const { data, error } = await supabase.auth.getUser(accessToken);
+  if (error || !data.user?.id) return null;
+  return data.user.id;
+}
 
 async function startServer() {
   const app = express();
@@ -28,6 +77,13 @@ async function startServer() {
   // Telegram Webhook Endpoint
   app.post("/api/webhook/telegram", async (req, res) => {
     try {
+      if (telegramWebhookSecret) {
+        const incomingSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "");
+        if (!safeCompare(incomingSecret, telegramWebhookSecret)) {
+          return res.status(401).send("Unauthorized");
+        }
+      }
+
       const { message } = req.body;
       if (!message || !message.text) {
         return res.status(200).send("OK");
@@ -38,7 +94,10 @@ async function startServer() {
       const telegramUserId = message.from.id;
       const telegramUsername = message.from.username;
 
-      console.log(`Received message from ${telegramUserId}: ${text}`);
+      if (isRateLimited(`telegram:${telegramUserId}`)) {
+        await sendTelegramMessage(chatId, "⚠️ Muitas mensagens em pouco tempo. Aguarde alguns segundos e tente novamente.");
+        return res.status(200).send("OK");
+      }
 
       // Check if this is a linking code
       if (text.startsWith("/start ") || text.length === 6) {
@@ -102,15 +161,21 @@ async function startServer() {
   // In-App Chat Endpoint
   app.post("/api/agent/chat", async (req, res) => {
     try {
-      // In a real app, verify the user's JWT token here.
-      // For this implementation, we expect the client to send the userId securely.
-      const { userId, text } = req.body;
-      
-      if (!userId || !text) {
-        return res.status(400).json({ error: "Missing userId or text" });
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
       }
 
-      const replyText = await processMessage(userId, text, "app");
+      const parsedBody = chatBodySchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        return res.status(400).json({ error: "Invalid request payload" });
+      }
+
+      if (isRateLimited(`chat:${userId}`)) {
+        return res.status(429).json({ error: "Rate limit exceeded. Try again shortly." });
+      }
+
+      const replyText = await processMessage(userId, parsedBody.data.text, "app");
       res.json({ reply: replyText });
     } catch (error) {
       console.error("Error in app chat:", error);
@@ -121,8 +186,19 @@ async function startServer() {
   // Generate Telegram Link Code
   app.post("/api/telegram/link", async (req, res) => {
     try {
-      const { userId } = req.body;
-      if (!userId) return res.status(400).json({ error: "Missing userId" });
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+      }
+
+      const parsedBody = telegramLinkBodySchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        return res.status(400).json({ error: "Invalid request payload" });
+      }
+
+      if (isRateLimited(`telegram-link:${userId}`)) {
+        return res.status(429).json({ error: "Rate limit exceeded. Try again shortly." });
+      }
 
       const code = Math.random().toString(36).substring(2, 8).toUpperCase();
       const expiresAt = new Date();

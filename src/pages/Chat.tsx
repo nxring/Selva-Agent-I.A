@@ -60,10 +60,19 @@ export default function Chat() {
     setIsLoading(true);
 
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        setMessages(prev => [...prev, { id: Date.now().toString(), message_role: "agent", content: "Sua sessão expirou. Faça login novamente." }]);
+        return;
+      }
+
       const res = await fetch("/api/agent/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId, text: userMsg })
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ text: userMsg })
       });
       
       if (res.ok) {
